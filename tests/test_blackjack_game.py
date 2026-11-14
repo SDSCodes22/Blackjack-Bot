@@ -1,4 +1,6 @@
+import asyncio
 import unittest
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 from cogs import blackjack_cog
@@ -464,6 +466,186 @@ class BlackjackGameTests(unittest.IsolatedAsyncioTestCase):
             embed = self.game.get_end_state_embed()
 
         self.assertEqual(embed.thumbnail.url, self.player1.default_avatar.url)
+
+
+class BlackjackGameViewTests(unittest.IsolatedAsyncioTestCase):
+    def make_game(self):
+        alice, bob = FakeUser(1, "Alice"), FakeUser(2, "Bob")
+        game = BlackjackGame(alice, bob, SimpleNamespace(id=123))
+        game.hands = {
+            alice: [("10", "Hearts"), ("K", "Clubs")],
+            bob: [("10", "Diamonds"), ("8", "Spades")],
+        }
+        game.deck = [("5", "Clubs"), ("2", "Spades")]
+        view = blackjack_cog.BlackjackGameView(game)
+        self.addCleanup(view.stop)
+        return game, view
+
+    def interaction(self, user, defer=None):
+        return SimpleNamespace(
+            user=user,
+            message=SimpleNamespace(id=123),
+            response=SimpleNamespace(defer=defer or AsyncMock()),
+            followup=SimpleNamespace(edit_message=AsyncMock()),
+            respond=AsyncMock(),
+        )
+
+    async def asyncSetUp(self):
+        color = patch.object(blackjack_cog, "get_average_avatar_color", AsyncMock(return_value=0x123456))
+        emoji = patch.object(blackjack_cog, "get_emoji", side_effect=lambda key: key)
+        color.start()
+        emoji.start()
+        self.addCleanup(color.stop)
+        self.addCleanup(emoji.stop)
+
+    async def test_delayed_actions_cannot_change_result_after_both_players_stand(self):
+        for action in ("hit", "stand"):
+            with self.subTest(action=action):
+                game, view = self.make_game()
+                started, release = asyncio.Event(), asyncio.Event()
+
+                async def defer():
+                    started.set()
+                    await release.wait()
+
+                delayed = self.interaction(game.player1, defer)
+                task = asyncio.create_task(getattr(view, action).callback(delayed))
+                try:
+                    await started.wait()
+                    await view.stand.callback(self.interaction(game.player1))
+                    await view.stand.callback(self.interaction(game.player2))
+                    self.assertTrue(game.is_game_over())
+                finally:
+                    release.set()
+                    await task
+
+                self.assertEqual(game.get_who_won(), game.player1)
+                self.assertEqual(len(game.hands[game.player1]), 2)
+                self.assertEqual(len(game.deck), 2)
+                self.assertEqual(game.turns_played, 2)
+                delayed.respond.assert_awaited_once_with("This game has already ended!", ephemeral=True)
+                delayed.followup.edit_message.assert_not_awaited()
+
+    async def test_delayed_actions_cannot_apply_when_turn_cycles_back(self):
+        for action in ("hit", "stand"):
+            with self.subTest(action=action):
+                game, view = self.make_game()
+                started, release = asyncio.Event(), asyncio.Event()
+
+                async def defer():
+                    started.set()
+                    await release.wait()
+
+                delayed = self.interaction(game.player1, defer)
+                task = asyncio.create_task(getattr(view, action).callback(delayed))
+                try:
+                    await started.wait()
+                    await view.stand.callback(self.interaction(game.player1))
+                    await view.hit.callback(self.interaction(game.player2))
+                    self.assertFalse(game.is_game_over())
+                    self.assertEqual(game.current_player, game.player1)
+                finally:
+                    release.set()
+                    await task
+
+                self.assertEqual(len(game.hands[game.player1]), 2)
+                self.assertEqual(game.deck, [("5", "Clubs")])
+                self.assertEqual(game.turns_played, 2)
+                delayed.respond.assert_awaited_once_with(
+                    "The turn changed while processing your click. Please try again.", ephemeral=True
+                )
+                delayed.followup.edit_message.assert_not_awaited()
+
+    async def test_actions_are_rejected_when_game_was_already_over(self):
+        for action in ("hit", "stand"):
+            with self.subTest(action=action):
+                game, view = self.make_game()
+                game.has_stood = {game.player1: True, game.player2: True}
+                click = self.interaction(game.player1)
+                await getattr(view, action).callback(click)
+                self.assertEqual(game.turns_played, 0)
+                self.assertEqual(len(game.deck), 2)
+                click.respond.assert_awaited_once_with("This game has already ended!", ephemeral=True)
+
+    async def test_normal_stand_preserves_hand_and_hit_draws_for_next_player(self):
+        game, view = self.make_game()
+        await view.stand.callback(self.interaction(game.player1))
+        self.assertEqual(len(game.hands[game.player1]), 2)
+        self.assertEqual(len(game.deck), 2)
+        await view.hit.callback(self.interaction(game.player2))
+        self.assertEqual(game.hands[game.player2][-1], ("2", "Spades"))
+        self.assertEqual(game.turns_played, 2)
+
+    async def test_next_turn_waits_until_previous_message_update_finishes(self):
+        game, view = self.make_game()
+        started, release = asyncio.Event(), asyncio.Event()
+        visible_turns = []
+
+        async def delayed_edit(**kwargs):
+            started.set()
+            await release.wait()
+            visible_turns.append(kwargs["embed"].description.splitlines()[0])
+
+        async def immediate_edit(**kwargs):
+            visible_turns.append(kwargs["embed"].description.splitlines()[0])
+
+        alice_click = self.interaction(game.player1)
+        alice_click.followup.edit_message.side_effect = delayed_edit
+        bob_click = self.interaction(game.player2)
+        bob_click.followup.edit_message.side_effect = immediate_edit
+        first = asyncio.create_task(view.stand.callback(alice_click))
+        second = None
+        try:
+            await started.wait()
+            second = asyncio.create_task(view.hit.callback(bob_click))
+            await asyncio.sleep(0)
+            bob_click.response.defer.assert_awaited_once()
+            self.assertEqual(game.turns_played, 1)
+            bob_click.followup.edit_message.assert_not_awaited()
+        finally:
+            release.set()
+            await first
+            if second is not None:
+                await second
+
+        self.assertEqual(visible_turns, ["<@2>'s turn", "<@1>'s turn"])
+        self.assertEqual(game.current_player, game.player1)
+        self.assertEqual(game.turns_played, 2)
+        bob_click.respond.assert_not_awaited()
+
+    async def test_overlapping_accepts_create_only_one_game(self):
+        alice, bob, charlie = FakeUser(1), FakeUser(2), FakeUser(3)
+        request = blackjack_cog.RequestBJGameView(alice)
+        self.addCleanup(request.stop)
+        started, release = asyncio.Event(), asyncio.Event()
+
+        async def delayed_edit(**kwargs):
+            self.addCleanup(kwargs["view"].stop)
+            started.set()
+            await release.wait()
+
+        first_click = self.interaction(bob)
+        first_click.followup.edit_message.side_effect = delayed_edit
+        with patch.object(blackjack_cog, "ONGOING_GAMES", {}):
+            # A rejected self-accept must not claim the challenge.
+            await request.create_game.callback(self.interaction(alice))
+            first = asyncio.create_task(request.create_game.callback(first_click))
+            try:
+                await started.wait()
+                original_game = blackjack_cog.ONGOING_GAMES[123]
+                for user in (bob, charlie):
+                    duplicate = self.interaction(user)
+                    await request.create_game.callback(duplicate)
+                    duplicate.respond.assert_awaited_once_with(
+                        "This challenge has already been accepted!", ephemeral=True
+                    )
+                    duplicate.followup.edit_message.assert_not_awaited()
+                    self.assertIs(blackjack_cog.ONGOING_GAMES[123], original_game)
+            finally:
+                release.set()
+                await first
+            self.assertEqual(original_game.player2, bob)
+            first_click.followup.edit_message.assert_awaited_once()
 
 
 if __name__ == "__main__":

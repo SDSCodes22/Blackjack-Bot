@@ -1,3 +1,4 @@
+import asyncio
 from multiprocessing import Value
 from typing import Type, Union
 import discord
@@ -253,58 +254,76 @@ class BlackjackGame:
 class BlackjackGameView(discord.ui.View):
     def __init__(self, game: BlackjackGame, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        self.game = game 
+        self.game = game
+        self._turn_lock = asyncio.Lock()
     
     @discord.ui.button(label="Hit", style=discord.ButtonStyle.blurple)
     async def hit(self, button: discord.Button, interaction: discord.Interaction):
+        turn_number = self.game.turns_played
         await interaction.response.defer()
-        user = _as_user(interaction.user)
-        # 1. Make sure that the user is the person is the person whose turn it is
-        if user != self.game.current_player and user in self.game.hands.keys():
-            await interaction.respond("It's not your turn!", ephemeral=True)
-            return
-        elif user != self.game.current_player:
-            await interaction.respond("You're not part of this game!", ephemeral=True)
-            return
-        # 2. Process turn
-        self.game.turn(True)
-        # 3. Check if it is a win, and if so, handle win state
-        if self.game.is_game_over():
-            end_embed = self.game.get_end_state_embed()
-            self.disable_all_items()
-            await interaction.followup.edit_message(message_id=interaction.message.id, embed=end_embed, view=self)
-            return 
-        # 4. Else, continue on with game
-        embed = await self.game.get_game_embed()
-        await interaction.followup.edit_message(message_id=interaction.message.id, embed=embed, view=self)
+        async with self._turn_lock:
+            if self.game.is_game_over():
+                await interaction.respond("This game has already ended!", ephemeral=True)
+                return
+            if self.game.turns_played != turn_number:
+                await interaction.respond("The turn changed while processing your click. Please try again.", ephemeral=True)
+                return
+            user = _as_user(interaction.user)
+            # 1. Make sure that the user is the person is the person whose turn it is
+            if user != self.game.current_player and user in self.game.hands.keys():
+                await interaction.respond("It's not your turn!", ephemeral=True)
+                return
+            elif user != self.game.current_player:
+                await interaction.respond("You're not part of this game!", ephemeral=True)
+                return
+            # 2. Process turn
+            self.game.turn(True)
+            # 3. Check if it is a win, and if so, handle win state
+            if self.game.is_game_over():
+                end_embed = self.game.get_end_state_embed()
+                self.disable_all_items()
+                await interaction.followup.edit_message(message_id=interaction.message.id, embed=end_embed, view=self)
+                return
+            # 4. Else, continue on with game
+            embed = await self.game.get_game_embed()
+            await interaction.followup.edit_message(message_id=interaction.message.id, embed=embed, view=self)
     
     @discord.ui.button(label="Stand", style=discord.ButtonStyle.green)
     async def stand(self, button: discord.Button, interaction: discord.Interaction):
+        turn_number = self.game.turns_played
         await interaction.response.defer()
-        user = _as_user(interaction.user)
-        # 1. Make sure that the user is the person is the person whose turn it is
-        if user != self.game.current_player and user in self.game.hands.keys():
-            await interaction.respond("It's not your turn!", ephemeral=True)
-            return
-        elif user != self.game.current_player:
-            await interaction.respond("You're not part of this game!", ephemeral=True)
-            return
-        # 2. Process turn
-        self.game.turn(False)
-        # 3. Check if it is a win, and if so, handle win state
-        if self.game.is_game_over():
-            end_embed = self.game.get_end_state_embed()
-            self.disable_all_items()
-            await interaction.followup.edit_message(message_id=interaction.message.id, embed=end_embed, view=self)
-            return 
-        # 4. Else, continue on with game
-        embed = await self.game.get_game_embed()
-        await interaction.followup.edit_message(message_id=interaction.message.id, embed=embed, view=self)
+        async with self._turn_lock:
+            if self.game.is_game_over():
+                await interaction.respond("This game has already ended!", ephemeral=True)
+                return
+            if self.game.turns_played != turn_number:
+                await interaction.respond("The turn changed while processing your click. Please try again.", ephemeral=True)
+                return
+            user = _as_user(interaction.user)
+            # 1. Make sure that the user is the person is the person whose turn it is
+            if user != self.game.current_player and user in self.game.hands.keys():
+                await interaction.respond("It's not your turn!", ephemeral=True)
+                return
+            elif user != self.game.current_player:
+                await interaction.respond("You're not part of this game!", ephemeral=True)
+                return
+            # 2. Process turn
+            self.game.turn(False)
+            # 3. Check if it is a win, and if so, handle win state
+            if self.game.is_game_over():
+                end_embed = self.game.get_end_state_embed()
+                self.disable_all_items()
+                await interaction.followup.edit_message(message_id=interaction.message.id, embed=end_embed, view=self)
+                return
+            # 4. Else, continue on with game
+            embed = await self.game.get_game_embed()
+            await interaction.followup.edit_message(message_id=interaction.message.id, embed=embed, view=self)
         
 class RequestBJGameView(discord.ui.View):
     def __init__(self, player1: discord.User, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.player1 = player1
+        self._accepted = False
     
     @discord.ui.button(emoji="<:checkmark:1565005454956957696>", style=discord.ButtonStyle.green)
     async def create_game(self, button: discord.Button, interaction: discord.Interaction):
@@ -313,6 +332,10 @@ class RequestBJGameView(discord.ui.View):
         if player2 == self.player1:
             await interaction.respond("You cannot play against yourself!", ephemeral=True)
             return
+        if self._accepted:
+            await interaction.respond("This challenge has already been accepted!", ephemeral=True)
+            return
+        self._accepted = True
         # 1. Make a BlackjackGame instance
         game = BlackjackGame(self.player1, player2, interaction.message)
         # 2. Add to ongoing games
