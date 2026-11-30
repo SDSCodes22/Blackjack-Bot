@@ -25,6 +25,8 @@ class BlackjackGame:
         self.current_player = player1
         self.last_turn_time = time.time()
         self.turns_played = 0
+        self.final_response_turn: int | None = None
+        self._start_final_response_if_needed()
     
     def create_deck(self):
         """
@@ -172,6 +174,21 @@ class BlackjackGame:
         )
         return embed
         
+    def _start_final_response_if_needed(self) -> None:
+        """Give the opponent one final action when exactly one player has 21."""
+        if self.final_response_turn is not None:
+            return
+
+        player_one_has_21 = 21 in self.calculate_score(self.hands[self.player1])
+        player_two_has_21 = 21 in self.calculate_score(self.hands[self.player2])
+        if player_one_has_21 == player_two_has_21:
+            return
+
+        # Check the opening hands too, so the opponent acts first if needed.
+        self.current_player = self.player2 if player_one_has_21 else self.player1
+        # Either Hit or Stand advances the counter and uses the final chance.
+        self.final_response_turn = self.turns_played + 1
+
     def turn(self, did_hit: bool):
         """Modifies internal state to account for turn e.g. dealing card, changing stand counter, modify current player.
         DOES NOT check for wins OR post new game embed
@@ -196,6 +213,7 @@ class BlackjackGame:
         self.current_player = self.player1 if self.current_player == self.player2 else self.player2
         # 4. Update turns played 
         self.turns_played += 1
+        self._start_final_response_if_needed()
         return new_card
         
     
@@ -207,6 +225,17 @@ class BlackjackGame:
         Returns:
             bool: Whether the game is over            
         """
+        if self.final_response_turn is not None:
+            # Let the opponent take their final turn even if they stood earlier.
+            return self.turns_played >= self.final_response_turn
+
+        # Two opening hands worth 21 are an immediate tie.
+        if self.turns_played == 0 and all(
+            21 in self.calculate_score(self.hands[player])
+            for player in (self.player1, self.player2)
+        ):
+            return True
+        
         # Case 1: Both players have stood in their last turn 
         if list(self.has_stood.values())[0] and list(self.has_stood.values())[1]:
             return True
@@ -341,7 +370,18 @@ class RequestBJGameView(discord.ui.View):
         # 2. Add to ongoing games
         ONGOING_GAMES[interaction.message.id] = game 
         # 3. Edit message with embed 
-        await interaction.followup.edit_message(message_id=interaction.message.id, embed=await game.get_game_embed(), view=BlackjackGameView(game))
+        view = BlackjackGameView(game)
+        if game.is_game_over():
+            view.disable_all_items()
+            embed = game.get_end_state_embed()
+        else:
+            embed = await game.get_game_embed()
+
+        await interaction.followup.edit_message(
+            message_id=interaction.message.id,
+            embed=embed,
+            view=view,
+        )
     
 
 ONGOING_GAMES = {}
