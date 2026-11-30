@@ -174,6 +174,21 @@ class BlackjackGame:
         )
         return embed
         
+    def _start_final_response_if_needed(self) -> None:
+        """Give the opponent one final action when exactly one player has 21."""
+        if self.final_response_turn is not None:
+            return
+
+        player_one_has_21 = 21 in self.calculate_score(self.hands[self.player1])
+        player_two_has_21 = 21 in self.calculate_score(self.hands[self.player2])
+        if player_one_has_21 == player_two_has_21:
+            return
+
+        # Check the opening hands too, so the opponent acts first if needed.
+        self.current_player = self.player2 if player_one_has_21 else self.player1
+        # Either Hit or Stand advances the counter and uses the final chance.
+        self.final_response_turn = self.turns_played + 1
+
     def turn(self, did_hit: bool):
         """Modifies internal state to account for turn e.g. dealing card, changing stand counter, modify current player.
         DOES NOT check for wins OR post new game embed
@@ -355,7 +370,7 @@ class RequestBJGameView(discord.ui.View):
         # 2. Add to ongoing games
         ONGOING_GAMES[interaction.message.id] = game 
         # 3. Edit message with embed 
-             view = BlackjackGameView(game)
+        view = BlackjackGameView(game)
         if game.is_game_over():
             view.disable_all_items()
             embed = game.get_end_state_embed()
