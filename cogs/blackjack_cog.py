@@ -247,11 +247,14 @@ class BlackjackGame:
         p2_scores = self.calculate_score(self.hands[self.player2])
         if self.current_player == self.player1 and self.has_stood[self.player2] and max(p2_scores) <= max(p1_scores):
             return True
-        # Case 4: On the first turn, Player 1 hit and has less value than Player 2 and Player 2 stands
-        if self.turns_played == 2 and \
-        (list(self.has_stood.values())[0] == False and list(self.has_stood.values())[1] == True) and \
-        max(p1_scores) < max(p2_scores): 
-            return True 
+        # Case 4: Player 1 hit and player 2 stood with a higher score
+        if (
+            self.current_player == self.player1
+            and not self.has_stood[self.player1]
+            and self.has_stood[self.player2]
+            and max(p1_scores) < max(p2_scores)
+        ):
+            return True
         return False
     
     def get_who_won(self) -> Union[discord.User, None]:
