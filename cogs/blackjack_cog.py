@@ -78,8 +78,13 @@ class BlackjackGame:
         for i in range(1, aces + 1):
             # For each Ace, first consider it as 11, then as 1. This gives us two possible scores for each Ace, so scores will usually double in size with each Ace.
             scores = [score + 11 for score in scores if score + 11 <= 21] + [score + 1 for score in scores]
-        # Return all possible scores, including those over 21 if the current player has busted
-        return list(dict.fromkeys(scores)) # Remove duplicates
+        # If there is a non-bust score, we want to return only those scores. If all scores are bust, we return all of them.
+        non_bust_scores = [score for score in scores if score <= 21]
+        if non_bust_scores:
+            return list(dict.fromkeys(non_bust_scores))  # Remove duplicates
+        else:
+            # Return all possible scores
+            return list(dict.fromkeys(scores)) # Remove duplicates
     
     def is_bust(self, player: discord.User) -> bool:
         """Returns whether a given player has busted
